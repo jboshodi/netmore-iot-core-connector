@@ -1,0 +1,265 @@
+AWSTemplateFormatVersion: 2010-09-09
+Description: Netmore LNS integration with AWS IoT
+
+Parameters: 
+  DassHost:
+    Type: String
+    Description: Netmore LoRaWAN Network Server host name
+    Default: "http://example.com"
+  AppId:
+    Type: String
+    Description: Application account ID for which you configure the integration
+    Default: "aws-iot-connector"
+  ExternalId:
+    Type: String
+    Description: External ID required for cross role authentication
+  AccountId:
+    Type: String
+    Description: Netmore Account ID required for creating Principal to allow to assume role
+  AccessToken:
+    Type: String
+    Description: Authentication token
+
+Resources:
+
+  AWSIoTConnector:
+    Type: 'AWS::CloudFormation::CustomResource'
+    Properties:
+      Token: !Ref AccessToken
+      App: !Ref AppId
+      Host: !Ref DassHost
+      PolicyName: !Ref 3PLnsPublishPolicy
+      ServiceToken: !GetAtt AWSIoTConnectorLambda.Arn
+      ExtId: !Ref ExternalId
+      AccId: !Ref AccountId
+
+  3PLnsPublishPolicy:
+    Type: 'AWS::IoT::Policy'
+    Properties:
+      PolicyDocument:
+        Version: 2012-10-17
+        Statement:
+          - Effect: Allow
+            Action:
+              - iot:Publish
+            Resource:
+              - !Sub arn:aws:iot:${AWS::Region}:${AWS::AccountId}:topic/3plns/lorawan/*/uplink_early
+              - !Sub arn:aws:iot:${AWS::Region}:${AWS::AccountId}:topic/3plns/lorawan/*/uplink
+              - !Sub arn:aws:iot:${AWS::Region}:${AWS::AccountId}:topic/3plns/lorawan/*/joininfo
+              - !Sub arn:aws:iot:${AWS::Region}:${AWS::AccountId}:topic/3plns/lorawan/*/nodeinfo
+              - !Sub arn:aws:iot:${AWS::Region}:${AWS::AccountId}:topic/3plns/lorawan/*/location
+              - !Sub arn:aws:iot:${AWS::Region}:${AWS::AccountId}:topic/3plns/lorawan/*/status
+              - !Sub arn:aws:iot:${AWS::Region}:${AWS::AccountId}:topic/3plns/lorawan/appchange
+      PolicyName: NetmorePublish-Policy
+
+  AWSIoTConnectorLambda:
+    Type: 'AWS::Lambda::Function'
+    Properties:
+      Code: 
+        S3Bucket: !Sub 3p-aws-integration-${AWS::Region}
+        S3Key: 3p-lambda-functions/packages/latest/3p-lambda-aws-connector.zip    
+      Timeout: 60
+      Handler: index.handler
+      Role: !GetAtt AWSIoTConnectorLambdaRole.Arn
+      Runtime: python3.11
+
+  AWSIoTConnectorLambdaRole:
+    Type: 'AWS::IAM::Role'
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: 2012-10-17
+        Statement:
+        - Effect: Allow
+          Principal:
+            Service:
+            - lambda.amazonaws.com
+          Action:
+          - sts:AssumeRole                
+      Path: /
+      Policies:
+        - PolicyName: CloudWatchLogsAccess
+          PolicyDocument:
+            Version: 2012-10-17
+            Statement:
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogGroup
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                  - logs:DescribeLogStreams
+                Resource: '*'      
+        - PolicyName: IoTCertificateManager
+          PolicyDocument:
+            Version: 2012-10-17
+            Statement:
+              - Effect: Allow
+                Action:
+                  - iot:CreateKeysAndCertificate
+                  - iot:DescribeEndpoint
+                Resource: '*'                
+        - PolicyName: CertificateAccess
+          PolicyDocument:
+            Version: 2012-10-17
+            Statement:
+              - Effect: Allow
+                Action:
+                  - iot:AttachPrincipalPolicy
+                  - iot:DeleteCertificate
+                  - iot:ListPrincipalPolicies
+                  - iot:UpdateCertificate
+                  - iot:DetachPolicy
+                  - iot:DetachPrincipalPolicy 
+                  - iot:DetachThingPrincipal
+                Resource:
+                  - !Sub arn:aws:iot:${AWS::Region}:${AWS::AccountId}:cert/*                  
+        - PolicyName: PolicyManager
+          PolicyDocument:
+            Version: 2012-10-17
+            Statement:
+              - Effect: Allow
+                Action:
+                  - iot:DeletePolicy
+                  - iot:DeletePolicyVersion
+                  - iot:ListPolicyVersions
+                  - iot:ListTargetsForPolicy
+                Resource:
+                  - !Sub arn:aws:iot:${AWS::Region}:${AWS::AccountId}:policy/*
+        - PolicyName: ThingTypeManager
+          PolicyDocument:
+            Version: 2012-10-17
+            Statement:
+              - Effect: Allow
+                Action:
+                  - iot:CreateThingType
+                  - iot:DeleteThingType
+                  - iot:DeprecateThingType
+                Resource:
+                  - !Sub arn:aws:iot:${AWS::Region}:${AWS::AccountId}:thingtype/* 
+        - PolicyName: SystemsManagerAccess
+          PolicyDocument:
+            Version: 2012-10-17
+            Statement:
+              - Effect: Allow
+                Action:
+                  - ssm:PutParameter
+                  - ssm:DeleteParameter
+                  - ssm:GetParameterHistory
+                  - ssm:GetParametersByPath
+                  - ssm:GetParameters
+                  - ssm:GetParameter
+                  - ssm:DeleteParameters
+                Resource: !Sub arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/3p_aws_iot/*
+        - PolicyName: LambdaFunctionManager
+          PolicyDocument:
+            Version: 2012-10-17
+            Statement:
+              - Effect: Allow
+                Action:
+                  - lambda:ListFunctions
+                  - lambda:GetFunctionConfiguration
+                  - lambda:UpdateFunctionConfiguration
+                Resource: '*'
+        - PolicyName: IamPolicyManager
+          PolicyDocument:
+            Version: 2012-10-17
+            Statement:
+              - Effect: Allow
+                Action:
+                  - iam:CreateRole
+                  - iam:DeleteRole
+                  - iam:PutRolePolicy
+                Resource: '*'
+  
+  SendPayloadToDeviceRule:
+    Type: AWS::IoT::TopicRule
+    Properties:
+      RuleName: 3PLnsSendPayloadToDeviceRule
+      TopicRulePayload:
+        Description: >-
+          Hexadecimal or base64 encoded payloads published to a pre-defined topic including the target DevEUI
+          are sent to a Lambda function that republishes the messages by making POST requests to the appropriate
+          OrbiWise LNS server for it to transmit them to the devices on next opportunity.
+        AwsIotSqlVersion: 2016-03-23
+        RuleDisabled: false
+        Sql: !Sub 
+          - |
+            SELECT
+              aws_lambda('${functionArn}', {'data': data, 'port': port, 'confirmed': confirmed, 'data_format': data_format, 'fcnt': fcnt, 'deveui': topic(3)}
+            ) as result
+            FROM '3plns/lorawan/+/downlink'
+          - { functionArn: !GetAtt SendPayloadToDeviceHook.Arn }
+        Actions:
+          - Republish:
+              RoleArn: !GetAtt SendDataToDeviceRuleRepublishRole.Arn
+              Topic: 3plns/lorawan/${topic(3)}/downlink/status
+              Qos: 0
+  SendPayloadToDeviceHook:
+    Type: 'AWS::Lambda::Function'
+    Properties:
+      Code: 
+        S3Bucket: !Sub 3p-aws-integration-${AWS::Region}
+        S3Key: 3p-lambda-functions/packages/latest/3p-lambda-send-downlink.zip  
+      Handler: send_downlink_packet.handler
+      Role: !GetAtt SendDataToDeviceExecutionRole.Arn
+      Runtime: python3.11
+      Timeout: 60
+  SendDataToDeviceExecutionRole:
+    Type: 'AWS::IAM::Role'
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: 2012-10-17
+        Statement:
+        - Effect: Allow
+          Principal:
+            Service:
+            - lambda.amazonaws.com
+          Action:
+          - sts:AssumeRole                
+      Path: /
+      Policies:
+        - PolicyName: AllowLambdaLogs
+          PolicyDocument:
+            Version: 2012-10-17
+            Statement:
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogGroup
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                  - logs:DescribeLogStreams
+                Resource: !Sub arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/*
+        - PolicyName: ManageParameterStore
+          PolicyDocument:
+            Version: 2012-10-17
+            Statement:
+              - Effect: Allow
+                Action:
+                  - ssm:PutParameter
+                  - ssm:DeleteParameter
+                  - ssm:GetParameterHistory
+                  - ssm:GetParametersByPath
+                  - ssm:GetParameters
+                  - ssm:GetParameter
+                  - ssm:DeleteParameters
+                Resource: !Sub arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/3p_aws_iot/*
+  SendDataToDeviceRuleRepublishRole:
+    Type: "AWS::IAM::Role"
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: 2012-10-17
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service:
+                - iot.amazonaws.com
+            Action:
+              - "sts:AssumeRole"
+      Policies:
+        - PolicyName: RepublishAction
+          PolicyDocument:
+            Version: 2012-10-17
+            Statement:
+              - Effect: Allow
+                Action: iot:Publish
+                Resource: 
+                  !Sub arn:aws:iot:${AWS::Region}:${AWS::AccountId}:topic/3plns/lorawan/*/downlink/status
